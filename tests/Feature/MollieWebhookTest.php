@@ -8,7 +8,10 @@ declare(strict_types=1);
  * dry-ecommerce's PaymentWebhook hands that to the ledger, which writes what
  * is new and derives the order's status. The replay and late-arrival tests
  * run through the real ledger, because its dedupe on (provider, kind,
- * reference) is the whole idempotency story.
+ * reference) is the whole idempotency story. Every webhook test goes
+ * through handle()'s locked path: the report is applied inside the real
+ * OrderLock::run(), to the order as read under the lock; only the lock's
+ * statements are recorded instead of sent (see RecordingOrderLock).
  */
 
 use Mollie\Api\Exceptions\ServiceUnavailableException;
@@ -17,7 +20,12 @@ use Mollie\Api\Fake\MockResponse;
 use Mollie\Api\Fake\SequenceMockResponse;
 use Mollie\Api\Http\PendingRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
+use Oak\Dispatcher\Dispatcher;
+use Tests\Support\InMemoryOrder;
+use Tests\Support\InMemoryPaymentLedger;
 use Tests\Support\InMemoryPaymentWebhook;
+use Tests\Support\RecordingOrderLock;
+use Tnt\Ecommerce\Events\Order\Paid;
 use Tnt\Ecommerce\Payment\EntryKind;
 use Tnt\Ecommerce\Payment\Movement;
 use Tnt\Ecommerce\Payment\PaymentReport;
@@ -213,13 +221,25 @@ it('moves the order through the package webhook and ledger', function (
 
     $ledger = makeLedger();
     $order = orderPayingWith($ledger, 'tr_first');
-    $webhook = new InMemoryPaymentWebhook(makeGateway($client), $ledger);
+    $lock = new RecordingOrderLock($order);
+    $webhook = new InMemoryPaymentWebhook(makeGateway($client), $ledger, $lock);
 
     foreach ($bodies as $_) {
         $webhook->handle('tr_first');
     }
 
     expect($order->getPaymentStatus())->toBe($expected);
+    // One transaction of its own per webhook call.
+    expect($lock->calls)->toBe(
+        array_merge(
+            ...array_fill(0, count($bodies), [
+                'isolate',
+                'begin',
+                'lock 7',
+                'commit',
+            ])
+        )
+    );
 })->with([
     'paid' => [[paidMolliePaymentBody('tr_first')], PaymentStatus::Paid],
     // A late expired is recorded, and the money outranks it.
@@ -310,9 +330,11 @@ it('keeps the method and card brand on the order it paid', function (): void {
     $ledger = makeLedger();
     $order = orderPayingWith($ledger, 'tr_first');
 
-    (new InMemoryPaymentWebhook(makeGateway($client), $ledger))->handle(
-        'tr_first'
-    );
+    (new InMemoryPaymentWebhook(
+        makeGateway($client),
+        $ledger,
+        new RecordingOrderLock($order)
+    ))->handle('tr_first');
 
     expect($order->getPaymentStatus())->toBe(PaymentStatus::Paid);
     expect($order->getPaymentMethod())->toBe('creditcard');
@@ -333,8 +355,12 @@ it('writes nothing for a replayed report', function (): void {
     ]);
 
     $ledger = makeLedger();
-    orderPayingWith($ledger, 'tr_first');
-    $webhook = new InMemoryPaymentWebhook(makeGateway($client), $ledger);
+    $order = orderPayingWith($ledger, 'tr_first');
+    $webhook = new InMemoryPaymentWebhook(
+        makeGateway($client),
+        $ledger,
+        new RecordingOrderLock($order)
+    );
 
     $webhook->handle('tr_first');
     $afterFirst = $ledger->kinds();
@@ -359,11 +385,70 @@ it('refuses a payment id no order carries', function (): void {
     ]);
 
     $ledger = makeLedger();
-    $webhook = new InMemoryPaymentWebhook(makeGateway($client), $ledger);
+    $lock = new RecordingOrderLock();
+    $webhook = new InMemoryPaymentWebhook(makeGateway($client), $ledger, $lock);
 
     try {
         $webhook->handle('tr_never_issued');
     } finally {
         expect($ledger->kinds())->toBe(['unknown_payment']);
+        expect($ledger->written[0]->payment_id)->toBe('tr_never_issued');
+        expect($ledger->written[0]->order)->toBeNull();
+        // No order to lock: no transaction was opened.
+        expect($lock->calls)->toBe([]);
     }
 })->throws(UnknownPayment::class, 'tr_never_issued');
+
+it(
+    'applies a paid webhook under the order lock, to the order read there',
+    function (): void {
+        $client = new MockMollieClient([
+            GetPaymentRequest::class => MockResponse::ok(
+                paidMolliePaymentBody('tr_first')
+            ),
+        ]);
+
+        $paidHeard = 0;
+        $dispatcher = new Dispatcher();
+        $dispatcher->addListener(Paid::class, function () use (
+            &$paidHeard
+        ): void {
+            $paidHeard++;
+        });
+        $ledger = new InMemoryPaymentLedger($dispatcher);
+        $found = orderPayingWith($ledger, 'tr_first');
+
+        // The row as the lock reads it: a copy of its own, not the order the
+        // attempt's entry led findOrder() to.
+        $row = clone $found;
+        $lock = new RecordingOrderLock($row);
+
+        (new InMemoryPaymentWebhook(
+            makeGateway($client),
+            $ledger,
+            $lock
+        ))->handle('tr_first');
+
+        expect($lock->calls)->toBe(['isolate', 'begin', 'lock 7', 'commit']);
+        // Read as the order's own class.
+        expect($lock->classes)->toBe([InMemoryOrder::class]);
+
+        $captures = array_values(
+            array_filter(
+                $ledger->written,
+                fn($entry): bool => $entry->kind === 'captured'
+            )
+        );
+
+        expect($captures)->toHaveCount(1);
+        expect($captures[0]->reference)->toBe('tr_first');
+        expect($captures[0]->amount)->toBe(1250);
+        expect($captures[0]->order)->toBe($row);
+        expect($row->getPaymentStatus())->toBe(PaymentStatus::Paid);
+        expect($row->getBalance())->toBe(0);
+        expect($paidHeard)->toBe(1);
+
+        // The copy findOrder() returned was not written to.
+        expect($found->getPaymentStatus())->toBe(PaymentStatus::Pending);
+    }
+);
