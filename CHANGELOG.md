@@ -5,6 +5,12 @@ follow [Semantic Versioning](https://semver.org). New entries are generated from
 commit messages by [dry-ci](https://github.com/TallieuTallieu/dry-ci); past
 entries may be edited by hand.
 
+## 6.3.1 - 2026-12-18
+
+### Other changes
+
+- **mollie:** Run the webhook tests through the order lock, and fix the installation address
+
 ## 6.3.0 - 2026-12-18
 
 ### Features
