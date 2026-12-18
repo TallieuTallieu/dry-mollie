@@ -5,6 +5,12 @@ follow [Semantic Versioning](https://semver.org). New entries are generated from
 commit messages by [dry-ci](https://github.com/TallieuTallieu/dry-ci); past
 entries may be edited by hand.
 
+## 6.3.0 - 2026-12-18
+
+### Features
+
+- **mollie:** Payment links for the balance due, withdrawing a payment, charging only what is due
+
 ## 6.2.0 - 2026-12-18
 
 ### Features
