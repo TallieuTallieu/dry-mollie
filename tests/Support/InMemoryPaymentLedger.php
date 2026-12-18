@@ -70,6 +70,19 @@ final class InMemoryPaymentLedger extends PaymentLedger
     }
 
     /**
+     * dry-ecommerce writes the order's `balance` column on its own; the
+     * order already holds it in memory here.
+     *
+     * @param Order $order
+     * @param int $balance
+     * @return void
+     */
+    protected function writeBalance(Order $order, int $balance): void
+    {
+        //
+    }
+
+    /**
      * The kinds written so far, in order — the shape most tests assert.
      *
      * @return list<string>

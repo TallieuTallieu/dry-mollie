@@ -38,6 +38,18 @@ final class InMemoryOrder extends Order implements PaysAtDeskInterface
     }
 
     /**
+     * dry-ecommerce's `saveColumns()` seam: the row stays in memory.
+     *
+     * @param string $sql
+     * @param list<mixed> $params
+     * @return void
+     */
+    protected function writeColumns(string $sql, array $params): void
+    {
+        //
+    }
+
+    /**
      * @return list<PaymentEntry>
      */
     public function getPaymentEntries(): array
