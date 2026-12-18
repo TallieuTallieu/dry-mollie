@@ -351,9 +351,12 @@ it('writes nothing for a replayed report', function (): void {
 });
 
 it('refuses a payment id no order carries', function (): void {
-    // No expected responses: the handler must refuse BEFORE asking Mollie —
-    // any API call here would fail the test loudly.
-    $client = new MockMollieClient([]);
+    // One call only: whether it was made through a payment link. Mollie
+    // does not know it, so it stays the posted id; the report is never
+    // asked for — a second call here would fail the test loudly.
+    $client = new MockMollieClient([
+        GetPaymentRequest::class => MockResponse::notFound(),
+    ]);
 
     $ledger = makeLedger();
     $webhook = new InMemoryPaymentWebhook(makeGateway($client), $ledger);

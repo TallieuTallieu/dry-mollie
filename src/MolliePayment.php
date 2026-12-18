@@ -7,15 +7,22 @@ namespace Tnt\Mollie;
 use dry\Debug;
 use dry\log\Log;
 use Mollie\Api\Exceptions\MollieException;
+use Mollie\Api\Exceptions\NotFoundException;
+use Mollie\Api\Exceptions\ValidationException;
 use Mollie\Api\Http\Data\Money as MollieMoney;
+use Mollie\Api\MollieApiClient;
 use Mollie\Api\Resources\Chargeback;
 use Mollie\Api\Resources\Payment;
+use Mollie\Api\Resources\PaymentLink;
 use Mollie\Api\Resources\Refund;
 use Mollie\Api\Types\PaymentMethod;
 use Mollie\Api\Types\PaymentQuery;
 use Oak\Contracts\Config\RepositoryInterface;
+use Tnt\Ecommerce\Contracts\CancelsPaymentInterface;
 use Tnt\Ecommerce\Contracts\OrderInterface;
 use Tnt\Ecommerce\Contracts\PaymentGatewayInterface;
+use Tnt\Ecommerce\Contracts\ResolvesPaymentIdInterface;
+use Tnt\Ecommerce\Contracts\SupplementsPaymentInterface;
 use Tnt\Ecommerce\Contracts\TestModeInterface;
 use Tnt\Ecommerce\Model\Order;
 use Tnt\Ecommerce\Money;
@@ -35,16 +42,31 @@ use Tnt\Mollie\Contracts\PaysAtDeskInterface;
  * Mollie payment and says so, reportOf() tells what Mollie knows about it:
  * its status, its money and how it was paid. It reports and the package
  * writes — no `payment_id`, no `payment_status`, no events, no redirect.
+ * supplement() charges a balance due through a Mollie payment link,
+ * resolvePaymentId() finds that link for the payment Mollie posts, and
+ * cancel() withdraws a payment or a link when the ledger abandons it.
  * isTestMode() says whether it runs on a Mollie test key.
  * See docs/gateway.md.
  */
-class MolliePayment implements PaymentGatewayInterface, TestModeInterface
+class MolliePayment implements
+    PaymentGatewayInterface,
+    TestModeInterface,
+    SupplementsPaymentInterface,
+    CancelsPaymentInterface,
+    ResolvesPaymentIdInterface
 {
     /**
      * The name every ledger entry is filed under. Never change it: the
      * entries a shop already has would be orphaned.
      */
     private const PROVIDER = 'mollie';
+
+    /**
+     * How Mollie's ids start: a payment's, and a payment link's.
+     */
+    private const PAYMENT_PREFIX = 'tr_';
+
+    private const LINK_PREFIX = 'pl_';
 
     /**
      * The `mollie.return_order` value that names the order by its uuid in
@@ -126,9 +148,10 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
     }
 
     /**
-     * Create the Mollie payment for an order and answer where the visitor
-     * must go. A zero total is settled on the spot, like NullPayment, and so
-     * is cash at the desk; the desk's terminal gets a point-of-sale payment.
+     * Create the Mollie payment for what the order still owes — its total
+     * less what a voucher paid toward it — and answer where the visitor must
+     * go. Nothing owed is settled on the spot, like NullPayment, and so is
+     * cash at the desk; the desk's terminal gets a point-of-sale payment.
      *
      * @param OrderInterface $order
      * @return PaymentOutcome
@@ -137,8 +160,10 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
      */
     public function pay(OrderInterface $order): PaymentOutcome
     {
-        // Free beats cash: a €0 order at the desk files no method either.
-        if ($order->getTotal() <= 0) {
+        $due = $this->dueOf($order);
+
+        // Free beats cash: nothing due at the desk files no method either.
+        if ($due <= 0) {
             return $this->settleOnTheSpot('free', 0);
         }
 
@@ -152,7 +177,7 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
         if ($desk === DeskPayment::Cash) {
             return $this->settleOnTheSpot(
                 'cash',
-                $order->getTotal(),
+                $due,
                 DeskPayment::Cash->value
             );
         }
@@ -242,9 +267,155 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
     }
 
     /**
+     * Start a Mollie payment link for the balance due: $cents for the
+     * order, beside its first payment. A link, not a payment: it lives until
+     * paid or withdrawn, so the shop can mail it. Always online — a
+     * supplement is never cash or the desk's terminal. Answers the link's
+     * id and its page, which the ledger files the attempt under; the payment
+     * made through it posts an id of its own, which resolvePaymentId()
+     * leads back to the link.
+     *
+     * @param OrderInterface $order
+     * @param int $cents The balance due, above 0.
+     * @return PaymentOutcome
+     */
+    public function supplement(
+        OrderInterface $order,
+        int $cents
+    ): PaymentOutcome {
+        // The return URL and description need the package's model, as in
+        // pay().
+        if (!$order instanceof Order) {
+            $this->debugLog(
+                'Payment link refused: not the package order model',
+                ['order_class' => $order::class]
+            );
+
+            return new PaymentRefused();
+        }
+
+        try {
+            // Built here, not injected, so a bad API key fails inside this try.
+            $mollie = $this->clients->make();
+            $payload = $this->linkPayload($order, $cents);
+
+            $this->debugLog('Creating payment link', [
+                'order_id' => (int) $order->id,
+                'payload' => $payload,
+            ]);
+
+            $link = $mollie->paymentLinks->create($payload);
+        } catch (MollieException $exception) {
+            $this->debugLog('Payment link refused by Mollie', [
+                'order_id' => (int) $order->id,
+                'exception' => $exception,
+            ]);
+
+            return new PaymentRefused();
+        }
+
+        $checkoutUrl = $link->getCheckoutUrl();
+
+        if ($checkoutUrl === null) {
+            // Nowhere to send the customer: as dead as a refused link.
+            $this->debugLog('Payment link refused: no checkout url', [
+                'order_id' => (int) $order->id,
+                'payment_id' => $link->id,
+            ]);
+
+            return new PaymentRefused($link->id);
+        }
+
+        $this->debugLog('Payment link created', [
+            'order_id' => (int) $order->id,
+            'payment_id' => $link->id,
+            'checkout_url' => $checkoutUrl,
+        ]);
+
+        return new PaymentRedirect($link->id, $checkoutUrl);
+    }
+
+    /**
+     * The payment link a payment Mollie posted was made through — the id
+     * the order's attempt is filed under — else the posted id unchanged:
+     * for a payment that is no link's, for an id that is no payment's, and
+     * for one Mollie does not know, which the webhook then records as
+     * unknown. The webhook asks only for an id it knows nothing of.
+     *
+     * @param string $paymentId
+     * @return string
+     *
+     * @throws MollieException When Mollie cannot be asked, so the webhook
+     *                         fails and Mollie retries.
+     */
+    public function resolvePaymentId(string $paymentId): string
+    {
+        if (!str_starts_with($paymentId, self::PAYMENT_PREFIX)) {
+            return $paymentId;
+        }
+
+        try {
+            $payment = $this->clients->make()->payments->get($paymentId);
+        } catch (NotFoundException) {
+            return $paymentId;
+        }
+
+        // Not a typed field of the SDK's payment: it keeps it as Mollie
+        // sends it.
+        $link = get_object_vars($payment)['paymentLinkId'] ?? null;
+
+        $resolved =
+            is_string($link) && str_starts_with($link, self::LINK_PREFIX)
+                ? $link
+                : $paymentId;
+
+        $this->debugLog('Payment id resolved', [
+            'payment_id' => $paymentId,
+            'resolved' => $resolved,
+        ]);
+
+        return $resolved;
+    }
+
+    /**
+     * Withdraw a payment or a payment link at Mollie, so it takes no money
+     * after, and report it as reportOf() would. A payment is canceled while
+     * Mollie allows it; a link still open is archived. One that got
+     * somewhere first — paid, expired, already archived, no longer
+     * cancelable — is reported as it stands. Null for an id Mollie does
+     * not know, and for one it never saw (free, cash): nothing to withdraw.
+     *
+     * @param string $paymentId
+     * @return PaymentReport|null
+     *
+     * @throws MollieException When Mollie cannot be asked; nothing is
+     *                         withdrawn then, and the attempt stays live.
+     * @throws \Tnt\Ecommerce\NotAnAmount If Mollie's amounts are unreadable.
+     */
+    public function cancel(string $paymentId): ?PaymentReport
+    {
+        try {
+            return match (true) {
+                str_starts_with($paymentId, self::PAYMENT_PREFIX)
+                    => $this->cancelPayment($paymentId),
+                str_starts_with($paymentId, self::LINK_PREFIX)
+                    => $this->withdrawLink($paymentId),
+                default => null,
+            };
+        } catch (NotFoundException) {
+            $this->debugLog('Cancel: Mollie does not know the payment', [
+                'payment_id' => $paymentId,
+            ]);
+
+            return null;
+        }
+    }
+
+    /**
      * What Mollie's API says about a payment now — never the webhook body,
      * which carries only the id. The whole story every time: the ledger
-     * writes only what it does not hold yet.
+     * writes only what it does not hold yet. A payment link (`pl_`) is
+     * reported through its payments: see linkReport().
      *
      * Failures are deliberately not caught here: the webhook wants them, so
      * the host can answer non-2xx and Mollie retries for hours.
@@ -258,26 +429,221 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
      */
     public function reportOf(string $paymentId): PaymentReport
     {
-        // Refunds and chargebacks ride along in the one call. A list, not
-        // Mollie's comma string: the SDK drops the string without a word.
-        $payment = $this->clients->make()->payments->get($paymentId, [
+        $mollie = $this->clients->make();
+
+        if (str_starts_with($paymentId, self::LINK_PREFIX)) {
+            return $this->linkReport($mollie, $paymentId);
+        }
+
+        return $this->reportPayment($this->fetchPayment($mollie, $paymentId));
+    }
+
+    /**
+     * Cancel a Mollie payment while Mollie allows it, and report it.
+     *
+     * @param string $paymentId
+     * @return PaymentReport
+     *
+     * @throws MollieException
+     * @throws \Tnt\Ecommerce\NotAnAmount
+     */
+    private function cancelPayment(string $paymentId): PaymentReport
+    {
+        $mollie = $this->clients->make();
+        $payment = $this->fetchPayment($mollie, $paymentId);
+
+        if ($payment->isCancelable !== true) {
+            // Paid, ended, or the customer is already paying: as it stands.
+            return $this->reportPayment($payment);
+        }
+
+        try {
+            $canceled = $mollie->payments->cancel($paymentId);
+        } catch (ValidationException) {
+            // It stopped being cancelable since: whatever it reached.
+            return $this->reportOf($paymentId);
+        }
+
+        return $this->reportPayment($canceled);
+    }
+
+    /**
+     * Archive a payment link still open, and report it: canceled, or what
+     * it reached first. Mollie's update asks the description again, so the
+     * link's own is sent along — the SDK's PaymentLink::archive() leaves it
+     * out and cannot be used.
+     *
+     * @param string $linkId
+     * @return PaymentReport
+     *
+     * @throws MollieException
+     * @throws \Tnt\Ecommerce\NotAnAmount
+     */
+    private function withdrawLink(string $linkId): PaymentReport
+    {
+        $mollie = $this->clients->make();
+        $link = $mollie->paymentLinks->get($linkId);
+
+        if (!$link->isPaid() && !$link->archived && !$this->hasExpired($link)) {
+            try {
+                $mollie->paymentLinks->update($linkId, [
+                    'description' => $link->description,
+                    'archived' => true,
+                ]);
+            } catch (ValidationException) {
+                // It got somewhere since: the report says where.
+            }
+        }
+
+        return $this->reportOf($linkId);
+    }
+
+    /**
+     * A payment link's report, filed under the link: every payment made
+     * through it that Mollie reads as paid, each with its capture (under
+     * the payment's own id), refunds and chargebacks, as for a payment.
+     * Two paid payments are two captures; the ledger reads the extra money
+     * as to give back. How it was paid is the first paid payment Mollie
+     * lists. With none paid: archived reads canceled, past its expiry
+     * expired, else pending — a payment that failed on the link's page
+     * leaves the link to pay with, so it ends nothing.
+     *
+     * @param MollieApiClient $mollie
+     * @param string $linkId
+     * @return PaymentReport
+     *
+     * @throws MollieException
+     * @throws \Tnt\Ecommerce\NotAnAmount
+     */
+    private function linkReport(
+        MollieApiClient $mollie,
+        string $linkId
+    ): PaymentReport {
+        /** @var list<Payment> $paid */
+        $paid = [];
+
+        foreach (
+            $mollie->paymentLinkPayments->iteratorForId($linkId)
+            as $payment
+        ) {
+            if ($payment instanceof Payment && $payment->isPaid()) {
+                // Again on its own: the list carries no refunds or
+                // chargebacks.
+                $paid[] = $this->fetchPayment($mollie, $payment->id);
+            }
+        }
+
+        if ($paid !== []) {
+            return $this->reported(
+                new PaymentReport(
+                    $linkId,
+                    PaymentStatus::Paid,
+                    array_merge(
+                        ...array_map(
+                            fn(Payment $payment): array => $this->movementsOf(
+                                $payment
+                            ),
+                            $paid
+                        )
+                    ),
+                    method: $this->methodOf($paid[0]),
+                    cardLabel: $this->cardLabelOf($paid[0])
+                ),
+                'paid'
+            );
+        }
+
+        $link = $mollie->paymentLinks->get($linkId);
+
+        [$status, $mollieStatus] = match (true) {
+            $link->archived => [PaymentStatus::Canceled, 'archived'],
+            $this->hasExpired($link) => [PaymentStatus::Expired, 'expired'],
+            default => [PaymentStatus::Pending, 'open'],
+        };
+
+        return $this->reported(
+            new PaymentReport($linkId, $status),
+            $mollieStatus
+        );
+    }
+
+    /**
+     * Whether a payment link is past its expiry. One without never expires.
+     *
+     * @param PaymentLink $link
+     * @return bool
+     */
+    private function hasExpired(PaymentLink $link): bool
+    {
+        if ($link->expiresAt === null || $link->expiresAt === '') {
+            return false;
+        }
+
+        $expiresAt = strtotime($link->expiresAt);
+
+        return $expiresAt !== false && $expiresAt <= time();
+    }
+
+    /**
+     * A Mollie payment with its refunds and chargebacks, in the one call.
+     *
+     * @param MollieApiClient $mollie
+     * @param string $paymentId
+     * @return Payment
+     *
+     * @throws MollieException
+     */
+    private function fetchPayment(
+        MollieApiClient $mollie,
+        string $paymentId
+    ): Payment {
+        // A list, not Mollie's comma string: the SDK drops the string
+        // without a word.
+        return $mollie->payments->get($paymentId, [
             'embed' => [
                 PaymentQuery::EMBED_REFUNDS,
                 PaymentQuery::EMBED_CHARGEBACKS,
             ],
         ]);
+    }
 
-        $report = new PaymentReport(
-            $payment->id,
-            $this->statusFor($payment),
-            $this->movementsOf($payment),
-            method: $this->methodOf($payment),
-            cardLabel: $this->cardLabelOf($payment)
+    /**
+     * A Mollie payment's report: its status, its money, how it was paid —
+     * logged as it goes out.
+     *
+     * @param Payment $payment
+     * @return PaymentReport
+     *
+     * @throws \Tnt\Ecommerce\NotAnAmount If Mollie's amounts are unreadable.
+     */
+    private function reportPayment(Payment $payment): PaymentReport
+    {
+        return $this->reported(
+            new PaymentReport(
+                $payment->id,
+                $this->statusFor($payment),
+                $this->movementsOf($payment),
+                method: $this->methodOf($payment),
+                cardLabel: $this->cardLabelOf($payment)
+            ),
+            $this->mollieStatus($payment)
         );
+    }
 
+    /**
+     * A report, logged as it goes out.
+     *
+     * @param PaymentReport $report
+     * @param string $mollieStatus Mollie's own word for it.
+     * @return PaymentReport
+     */
+    private function reported(
+        PaymentReport $report,
+        string $mollieStatus
+    ): PaymentReport {
         $this->debugLog('Payment reported', [
             'payment_id' => $report->paymentId,
-            'mollie_status' => $this->mollieStatus($payment),
+            'mollie_status' => $mollieStatus,
             'status' => $report->status->value,
             'method' => $report->method,
             'card_label' => $report->cardLabel,
@@ -292,6 +658,20 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
         ]);
 
         return $report;
+    }
+
+    /**
+     * What the order still owes: for the package's order its total less
+     * what was paid toward it — a voucher's part — else its total.
+     *
+     * @param OrderInterface $order
+     * @return int
+     */
+    private function dueOf(OrderInterface $order): int
+    {
+        return $order instanceof Order
+            ? $order->getOutstanding()
+            : $order->getTotal();
     }
 
     /**
@@ -364,8 +744,37 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
     }
 
     /**
-     * What every Mollie payment is sent: the money, the reference, where to
-     * report and which order it is for.
+     * What Mollie is sent for a supplement's payment link: the amount, the
+     * reference, where to report and where to return. No expiry — it lives
+     * until paid or withdrawn — and no metadata, which links do not take.
+     *
+     * @param Order $order
+     * @param int $cents
+     * @return array<string, mixed>
+     *
+     * @see https://docs.mollie.com/reference/create-payment-link
+     */
+    private function linkPayload(Order $order, int $cents): array
+    {
+        $webhookUrl = $this->configuredString('mollie.webhook_url');
+        $methods = $this->methods();
+
+        return [
+            'description' => (string) $order->order_id,
+            'amount' => [
+                'currency' => 'EUR',
+                'value' => Money::toDecimal($cents),
+            ],
+            'redirectUrl' => $this->returnUrl($order),
+            'webhookUrl' => $webhookUrl === '' ? null : $webhookUrl,
+            // A list even for one: a link takes no single method.
+            'allowedMethods' => is_string($methods) ? [$methods] : $methods,
+        ];
+    }
+
+    /**
+     * What every Mollie payment is sent: the money still due, the
+     * reference, where to report and which order it is for.
      *
      * @param Order $order
      * @return array<string, mixed>
@@ -377,7 +786,7 @@ class MolliePayment implements PaymentGatewayInterface, TestModeInterface
                 'currency' => 'EUR',
                 // The order's money is integer cents; Mollie wants '12.50'
                 // strings.
-                'value' => Money::toDecimal($order->getTotal()),
+                'value' => Money::toDecimal($this->dueOf($order)),
             ],
             'description' => (string) $order->order_id,
             'webhookUrl' => $this->configuredString('mollie.webhook_url'),

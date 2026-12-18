@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "1c46b20b92797b3976cce4f7128fe39f",
+    "content-hash": "5f09616304add5a62960237213c0d430",
     "packages": [
         {
             "name": "aws/aws-crt-php",
@@ -3550,16 +3550,16 @@
         },
         {
             "name": "tallieutallieu/dry-ecommerce",
-            "version": "3.39.0",
+            "version": "3.41.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/TallieuTallieu/dry-ecommerce",
-                "reference": "200468f42753a95825dc40d28a7469fa2bfe77ff"
+                "reference": "67480d1e4b29c10fe39624324d16f4b1b1e83fb0"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/TallieuTallieu/dry-ecommerce/zipball/200468f42753a95825dc40d28a7469fa2bfe77ff",
-                "reference": "200468f42753a95825dc40d28a7469fa2bfe77ff",
+                "url": "https://api.github.com/repos/TallieuTallieu/dry-ecommerce/zipball/67480d1e4b29c10fe39624324d16f4b1b1e83fb0",
+                "reference": "67480d1e4b29c10fe39624324d16f4b1b1e83fb0",
                 "shasum": ""
             },
             "require": {
@@ -3600,7 +3600,7 @@
                 "proprietary"
             ],
             "description": "E-commerce package",
-            "time": "2026-12-18T10:49:18+00:00"
+            "time": "2026-12-18T12:33:29+00:00"
         },
         {
             "name": "tallieutallieu/oak",

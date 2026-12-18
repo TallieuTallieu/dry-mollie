@@ -64,6 +64,7 @@ it(
 it('settles a free cash order as free, with no method', function (): void {
     $order = orderAwaitingPayment();
     $order->total = 0;
+    $order->balance = 0;
     $order->deskPayment = DeskPayment::Cash;
 
     /** @var PaymentSettled $outcome */
@@ -211,6 +212,34 @@ it(
         expect($order->getPaymentStatus())->toBe(PaymentStatus::Canceled);
     }
 );
+
+it('settles in cash only what a voucher left to pay', function (): void {
+    $order = orderAwaitingPayment();
+    $order->balance = 1000;
+    $order->deskPayment = DeskPayment::Cash;
+
+    /** @var PaymentSettled $outcome */
+    $outcome = makeGateway(new MockMollieClient([]))->pay($order);
+
+    expect($outcome->report->paymentId)->toStartWith('cash_');
+    expect($outcome->report->movements[0]->amount)->toBe(1000);
+});
+
+it('sends the terminal only what a voucher left to pay', function (): void {
+    $order = orderAwaitingPayment();
+    $order->balance = 1000;
+    $order->deskPayment = DeskPayment::Terminal;
+
+    $payload = createdPaymentPayload(
+        ['terminal_id' => 'term_7MgL4wea46qkRcoTZjWEH'],
+        $order
+    );
+
+    expect($payload['amount'] ?? null)->toBe([
+        'currency' => 'EUR',
+        'value' => '10.00',
+    ]);
+});
 
 /**
  * A Mollie point-of-sale payment as the API answers it: no checkout link.

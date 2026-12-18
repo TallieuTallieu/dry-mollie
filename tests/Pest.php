@@ -7,10 +7,16 @@ use Mollie\Api\Http\Requests\CreatePaymentRequest;
 use Mollie\Api\MollieApiClient;
 use Oak\Config\Repository;
 use Oak\Dispatcher\Dispatcher;
+use PHPUnit\Framework\AssertionFailedError;
 use Tests\Support\FixedMollieClientFactory;
 use Tests\Support\InMemoryOrder;
 use Tests\Support\InMemoryPaymentLedger;
+use Tnt\Ecommerce\Events\Order\Paid;
+use Tnt\Ecommerce\Order\OrderState;
+use Tnt\Ecommerce\Payment\EntryKind;
+use Tnt\Ecommerce\Payment\Movement;
 use Tnt\Ecommerce\Payment\PaymentRedirect;
+use Tnt\Ecommerce\Payment\PaymentReport;
 use Tnt\Ecommerce\Payment\PaymentStatus;
 use Tnt\Mollie\Contracts\MollieClientFactoryInterface;
 use Tnt\Mollie\MolliePayment;
@@ -70,6 +76,41 @@ function makeGateway(
 }
 
 /**
+ * What the last $requestClass request sent Mollie, as plain arrays; null
+ * when none went.
+ *
+ * @param MockMollieClient $client
+ * @param class-string $requestClass
+ * @return array<string, mixed>|null
+ */
+function sentPayload(MockMollieClient $client, string $requestClass): ?array
+{
+    $sent = null;
+
+    try {
+        $client->assertSent(function (PendingRequest $request) use (
+            $requestClass,
+            &$sent
+        ): bool {
+            if (!$request->getRequest() instanceof $requestClass) {
+                return false;
+            }
+
+            $sent = $request->payload()?->all();
+
+            return true;
+        });
+    } catch (AssertionFailedError) {
+        return null;
+    }
+
+    // The SDK hands value objects through; compare plain arrays.
+    $plain = json_decode((string) json_encode($sent), true);
+
+    return is_array($plain) ? $plain : [];
+}
+
+/**
  * What pay() sent Mollie to create the payment, with these config keys on
  * top of makeGateway()'s.
  *
@@ -89,19 +130,7 @@ function createdPaymentPayload(
 
     makeGateway($client, $mollie)->pay($order ?? orderAwaitingPayment());
 
-    $sent = [];
-
-    $client->assertSent(function (PendingRequest $request) use (&$sent): bool {
-        $payload = $request->payload()?->all();
-        $sent = is_array($payload) ? $payload : [];
-
-        return true;
-    });
-
-    // The SDK hands value objects through; compare plain arrays.
-    $plain = json_decode((string) json_encode($sent), true);
-
-    return is_array($plain) ? $plain : [];
+    return sentPayload($client, CreatePaymentRequest::class) ?? [];
 }
 
 /**
@@ -129,7 +158,8 @@ function makeLedger(): InMemoryPaymentLedger
 }
 
 /**
- * A placed order awaiting its payment.
+ * A placed order awaiting its payment: it owes its whole total, as
+ * `Cart::place()` writes the balance before pay().
  *
  * @return InMemoryOrder
  */
@@ -138,7 +168,9 @@ function orderAwaitingPayment(): InMemoryOrder
     $order = new InMemoryOrder();
     $order->id = 7;
     $order->order_id = '7-K4M7QX9RTB';
+    $order->state = OrderState::Placed->value;
     $order->total = 1250;
+    $order->balance = 1250;
     $order->payment_status = PaymentStatus::Pending->value;
 
     return $order;
@@ -168,6 +200,131 @@ function orderPayingWith(
     );
 
     return $order;
+}
+
+/**
+ * An order paid in full on `tr_first`, its total then raised by €2.50, and
+ * dry-ecommerce's real ledger over $gateway, so abandon() asks the gateway
+ * to cancel. Paid events are counted into $paidHeard.
+ *
+ * @param MolliePayment $gateway
+ * @param int $paidHeard
+ * @return array{InMemoryOrder, InMemoryPaymentLedger}
+ */
+function orderWithABalanceDue(
+    MolliePayment $gateway,
+    int &$paidHeard = 0
+): array {
+    $dispatcher = new Dispatcher();
+    $dispatcher->addListener(Paid::class, function () use (&$paidHeard): void {
+        $paidHeard++;
+    });
+
+    $ledger = new InMemoryPaymentLedger($dispatcher, null, $gateway);
+    $order = orderAwaitingPayment();
+
+    $ledger->start(
+        $order,
+        'mollie',
+        new PaymentRedirect(
+            'tr_first',
+            'https://pay.mollie.example/checkout/tr_first'
+        )
+    );
+    $ledger->apply(
+        $order,
+        'mollie',
+        new PaymentReport('tr_first', PaymentStatus::Paid, [
+            new Movement(EntryKind::Captured, 'tr_first', 1250),
+        ])
+    );
+
+    $order->total = 1500;
+    $ledger->rebalance($order);
+
+    return [$order, $ledger];
+}
+
+/**
+ * A Mollie payment link resource body, as the mock client will serve it:
+ * €2.50, open, no expiry.
+ *
+ * @param string $id
+ * @param array<string, mixed> $overrides
+ * @return array<string, mixed>
+ */
+function molliePaymentLinkBody(string $id, array $overrides = []): array
+{
+    return array_merge(
+        [
+            'resource' => 'payment-link',
+            'id' => $id,
+            'mode' => 'test',
+            'description' => '7-K4M7QX9RTB',
+            'amount' => ['value' => '2.50', 'currency' => 'EUR'],
+            'archived' => false,
+            'redirectUrl' => 'https://shop.example/checkout/return/?order=7',
+            'webhookUrl' => 'https://shop.example/mollie-webhook/',
+            'profileId' => 'pfl_test',
+            'createdAt' => '2026-09-05T10:00:00+00:00',
+            'paidAt' => null,
+            'expiresAt' => null,
+            '_links' => [
+                'self' => [
+                    'href' => 'https://api.mollie.com/v2/payment-links/' . $id,
+                    'type' => 'application/hal+json',
+                ],
+                'paymentLink' => [
+                    'href' => 'https://payment-links.mollie.example/' . $id,
+                    'type' => 'text/html',
+                ],
+            ],
+        ],
+        $overrides
+    );
+}
+
+/**
+ * The page of payments made through a payment link, as Mollie lists them.
+ *
+ * @param array<array<string, mixed>> $payments From molliePaymentBody().
+ * @return array<string, mixed>
+ */
+function linkPaymentsBody(array $payments = []): array
+{
+    return [
+        'count' => count($payments),
+        '_embedded' => ['payments' => array_values($payments)],
+        '_links' => [
+            'self' => [
+                'href' =>
+                    'https://api.mollie.com/v2/payment-links/pl_x/payments',
+                'type' => 'application/hal+json',
+            ],
+            'previous' => null,
+            'next' => null,
+        ],
+    ];
+}
+
+/**
+ * A payment made through a payment link and paid: €2.50, with the link's
+ * id as Mollie names it, refunds and chargebacks optionally embedded.
+ *
+ * @param string $id
+ * @param string $linkId
+ * @param list<array<string, mixed>> $refunds From refund().
+ * @return array<string, mixed>
+ */
+function paidLinkPaymentBody(
+    string $id,
+    string $linkId,
+    array $refunds = []
+): array {
+    return array_merge(paidMolliePaymentBody($id, $refunds), [
+        'amount' => ['value' => '2.50', 'currency' => 'EUR'],
+        'paymentLinkId' => $linkId,
+    ]);
 }
 
 /**
