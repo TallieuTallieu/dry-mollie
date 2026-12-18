@@ -19,6 +19,7 @@ use Mollie\Api\Http\Requests\GetPaginatedPaymentLinkPaymentsRequest;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
 use Tests\Support\InMemoryPaymentWebhook;
 use Tests\Support\NetworkFailure;
+use Tests\Support\RecordingOrderLock;
 use Tnt\Ecommerce\Contracts\OrderInterface;
 use Tnt\Ecommerce\Payment\PaymentRedirect;
 use Tnt\Ecommerce\Payment\PaymentRefused;
@@ -228,8 +229,11 @@ it('lands the payment made through the link on the order', function (): void {
     [$order, $ledger] = orderWithABalanceDue($gateway, $paidHeard);
 
     $ledger->startSupplement($order, $gateway);
-    (new InMemoryPaymentWebhook($gateway, $ledger))->handle('tr_link');
+    $lock = new RecordingOrderLock($order);
+    (new InMemoryPaymentWebhook($gateway, $ledger, $lock))->handle('tr_link');
 
+    // Resolved to the link before the lock; applied under it.
+    expect($lock->calls)->toBe(['isolate', 'begin', 'lock 7', 'commit']);
     expect($order->getPaymentStatus())->toBe(PaymentStatus::Paid);
     expect($order->getBalance())->toBe(0);
     expect($paidHeard)->toBe(1);

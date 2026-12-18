@@ -18,13 +18,13 @@ version numbering: dry-ecommerce's modern line (php 8.4, dry 4) is tagged
 composer require tallieutallieu/dry-mollie
 ```
 
-Neither package is on Packagist, so the project needs both VCS
-repositories — dry-ecommerce over plain git (`no-api` avoids GitHub's
-authenticated API), dry from Bitbucket over SSH:
+None of the three packages is on Packagist, so the project needs their VCS
+repositories — dry-mollie from GitHub over SSH, dry-ecommerce over plain git
+(`no-api` avoids GitHub's authenticated API), dry from Bitbucket over SSH:
 
 ```json
 "repositories": [
-  { "type": "vcs", "url": "git@github.com:reinvanoyen/dry-mollie.git" },
+  { "type": "vcs", "url": "git@github.com:TallieuTallieu/dry-mollie.git" },
   {
     "type": "vcs",
     "url": "https://github.com/TallieuTallieu/dry-ecommerce",
