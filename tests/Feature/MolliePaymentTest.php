@@ -172,6 +172,7 @@ it('settles a zero total on the spot, like NullPayment', function (): void {
 
     $order = orderAwaitingPayment();
     $order->total = 0;
+    $order->balance = 0;
 
     $outcome = $gateway->pay($order);
 
@@ -198,6 +199,7 @@ it('mints a fresh free payment per placement', function (): void {
 
     $order = orderAwaitingPayment();
     $order->total = 0;
+    $order->balance = 0;
 
     /** @var PaymentSettled $first */
     $first = $gateway->pay($order);
@@ -212,6 +214,7 @@ it('reads a free order as paid once the ledger has it', function (): void {
 
     $order = orderAwaitingPayment();
     $order->total = 0;
+    $order->balance = 0;
 
     $ledger->start(
         $order,
@@ -314,4 +317,29 @@ it('leaves a refused order failed once the ledger has it', function (): void {
     $ledger->start($order, 'mollie', makeGateway($client)->pay($order));
 
     expect($order->getPaymentStatus())->toBe(PaymentStatus::Failed);
+});
+
+it('charges only what a voucher left to pay', function (): void {
+    // A voucher paid €2.50 of the €12.50: the balance says what is due.
+    $order = orderAwaitingPayment();
+    $order->balance = 1000;
+
+    expect(createdPaymentPayload([], $order)['amount'] ?? null)->toBe([
+        'currency' => 'EUR',
+        'value' => '10.00',
+    ]);
+});
+
+it('settles as free when a voucher paid the whole total', function (): void {
+    // No expected responses: any API call would fail the test loudly.
+    $order = orderAwaitingPayment();
+    $order->balance = 0;
+
+    $outcome = makeGateway(new MockMollieClient([]))->pay($order);
+
+    expect($outcome)->toBeInstanceOf(PaymentSettled::class);
+
+    /** @var PaymentSettled $outcome */
+    expect($outcome->report->paymentId)->toStartWith('free_');
+    expect($outcome->report->movements[0]->amount)->toBe(0);
 });

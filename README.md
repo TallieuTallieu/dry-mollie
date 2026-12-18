@@ -15,7 +15,8 @@ composer require tallieutallieu/dry-mollie
 ```
 
 with the VCS repositories configured — dry-mollie and dry-ecommerce
-(`^3.35`, with the payment ledger and `TestModeInterface`) from GitHub, dry
+(`^3.41`, with the payment ledger, `TestModeInterface`, supplements and
+cancels) from GitHub, dry
 from Bitbucket.
 
 ## Wiring
