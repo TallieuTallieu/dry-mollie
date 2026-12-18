@@ -26,7 +26,8 @@ it: the entries a shop already has would be orphaned.
 [Test mode](#test-mode). It also implements dry-ecommerce's three optional
 payment contracts: `SupplementsPaymentInterface`, so a shop can charge the
 balance due of an edited order
-([A price difference](#a-price-difference)), `ResolvesPaymentIdInterface`,
+([Paying the balance due](#paying-the-balance-due)),
+`ResolvesPaymentIdInterface`,
 so the webhook finds that payment, and `CancelsPaymentInterface`, so an
 abandoned attempt really stops taking money
 ([Withdrawing a payment](#withdrawing-a-payment)).
@@ -166,7 +167,7 @@ abandoned attempt really stops taking money
     never asked.
 
     A payment link's id (`pl_…`) is reported through the payments made on
-    it; see [A price difference](#a-price-difference).
+    it; see [Paying the balance due](#paying-the-balance-due).
 
 **Re-placement:** `Cart::place()` on a failed, canceled or expired order
 calls `pay()` again. That is a fresh Mollie payment, and the new attempt
@@ -174,7 +175,7 @@ becomes the order's current one. The old attempt's entries stay, and a
 late webhook for it still finds the order through the ledger: if that old
 payment gets paid after all, its capture counts.
 
-## A price difference
+## Paying the balance due
 
 A paid order whose total rose since has a balance due. dry-ecommerce's
 `PaymentLedger::startSupplement($order, $gateway)` charges it, beside the
@@ -204,11 +205,11 @@ customer by mail as well as redirect to it.
 | An order model other than the package's | `PaymentRefused()`, without asking Mollie |
 
 The ledger files the attempt under the link's `pl_…` id. A refusal leaves
-the order `paid`; the shop decides what to do about the difference.
+the order `paid`; the shop decides what to do about the balance due.
 
 **A supplement is always online.** It is never cash or the desk's terminal,
 whatever the order's `getDeskPayment()` says: money taken at the desk for a
-difference is the shop's to record (dry-ecommerce's `receive()`).
+balance due is the shop's to record (dry-ecommerce's `receive()`).
 
 ### The webhook finds the link
 
@@ -316,7 +317,7 @@ pays online.
   `canceled` or `expired`, and the order is re-placeable as after any
   failed payment.
 
-A [price difference](#a-price-difference) is never charged at the desk:
+A [supplement](#paying-the-balance-due) is never charged at the desk:
 `supplement()` always makes an online payment link.
 
 ## What the project wires
@@ -443,7 +444,7 @@ of them — are the recovery there.
 ### 2. The webhook route
 
 Mollie POSTs `id=tr_...` when a payment changes — also for a payment made
-through a [price difference's link](#the-webhook-finds-the-link), which the
+through a [supplement's link](#the-webhook-finds-the-link), which the
 handler leads back to the link on its own. One route, project-side, handed
 to the package handler:
 

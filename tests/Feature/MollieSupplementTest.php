@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /*
- * supplement(): a price difference on a paid order is charged through a
+ * supplement(): the balance due on a paid order is charged through a
  * Mollie payment link, beside the order's first payment. The ledger files
  * the attempt under the link's pl_ id; the payment made through it posts a
  * tr_ id of its own, which resolvePaymentId() leads back to the link.
@@ -41,21 +41,10 @@ function createdLinkPayload(array $mollie = []): array
 
     makeGateway($client, $mollie)->supplement(orderAwaitingPayment(), 250);
 
-    $sent = [];
-
-    $client->assertSent(function (PendingRequest $request) use (&$sent): bool {
-        $payload = $request->payload()?->all();
-        $sent = is_array($payload) ? $payload : [];
-
-        return true;
-    });
-
-    $plain = json_decode((string) json_encode($sent), true);
-
-    return is_array($plain) ? $plain : [];
+    return sentPayload($client, CreatePaymentLinkRequest::class) ?? [];
 }
 
-it('creates a payment link for the price difference', function (): void {
+it('creates a payment link for the balance due', function (): void {
     $client = new MockMollieClient([
         CreatePaymentLinkRequest::class => MockResponse::created(
             molliePaymentLinkBody('pl_first')
@@ -73,7 +62,7 @@ it('creates a payment link for the price difference', function (): void {
 });
 
 it(
-    'sends the link the difference, the reference and the urls',
+    'sends the link the balance due, the reference and the urls',
     function (): void {
         $payload = createdLinkPayload();
 
@@ -187,7 +176,7 @@ it(
 
         $gateway = makeGateway($client);
         $paidHeard = 0;
-        [$order, $ledger] = orderOwingADifference($gateway, $paidHeard);
+        [$order, $ledger] = orderWithABalanceDue($gateway, $paidHeard);
 
         $outcome = $ledger->startSupplement($order, $gateway);
 
@@ -203,15 +192,13 @@ it(
         );
         expect($paidHeard)->toBe(1);
 
-        $client->assertSent(function (PendingRequest $request): bool {
-            $payload = $request->payload()?->all();
-            $amount = is_array($payload) ? $payload['amount'] ?? null : null;
-
-            return json_decode((string) json_encode($amount), true) === [
-                'currency' => 'EUR',
-                'value' => '2.50',
-            ];
-        });
+        expect(
+            sentPayload($client, CreatePaymentLinkRequest::class)['amount'] ??
+                null
+        )->toBe([
+            'currency' => 'EUR',
+            'value' => '2.50',
+        ]);
     }
 );
 
@@ -238,7 +225,7 @@ it('lands the payment made through the link on the order', function (): void {
 
     $gateway = makeGateway($client);
     $paidHeard = 0;
-    [$order, $ledger] = orderOwingADifference($gateway, $paidHeard);
+    [$order, $ledger] = orderWithABalanceDue($gateway, $paidHeard);
 
     $ledger->startSupplement($order, $gateway);
     (new InMemoryPaymentWebhook($gateway, $ledger))->handle('tr_link');

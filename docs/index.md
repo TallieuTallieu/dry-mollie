@@ -7,8 +7,8 @@ provider package copies.
 ## Pages
 
 - [Installation](installation.md) — requirements and the VCS repositories
-- [The gateway](gateway.md) — what the package does, a price difference
-  through a payment link, withdrawing a payment, paying at the desk (cash
+- [The gateway](gateway.md) — what the package does, paying the balance
+  due through a payment link, withdrawing a payment, paying at the desk (cash
   or the Mollie terminal), the three things a project wires (config, the
   webhook route, the return page), test-mode notes
 

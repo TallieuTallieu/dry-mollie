@@ -7,6 +7,7 @@ use Mollie\Api\Http\Requests\CreatePaymentRequest;
 use Mollie\Api\MollieApiClient;
 use Oak\Config\Repository;
 use Oak\Dispatcher\Dispatcher;
+use PHPUnit\Framework\AssertionFailedError;
 use Tests\Support\FixedMollieClientFactory;
 use Tests\Support\InMemoryOrder;
 use Tests\Support\InMemoryPaymentLedger;
@@ -75,6 +76,41 @@ function makeGateway(
 }
 
 /**
+ * What the last $requestClass request sent Mollie, as plain arrays; null
+ * when none went.
+ *
+ * @param MockMollieClient $client
+ * @param class-string $requestClass
+ * @return array<string, mixed>|null
+ */
+function sentPayload(MockMollieClient $client, string $requestClass): ?array
+{
+    $sent = null;
+
+    try {
+        $client->assertSent(function (PendingRequest $request) use (
+            $requestClass,
+            &$sent
+        ): bool {
+            if (!$request->getRequest() instanceof $requestClass) {
+                return false;
+            }
+
+            $sent = $request->payload()?->all();
+
+            return true;
+        });
+    } catch (AssertionFailedError) {
+        return null;
+    }
+
+    // The SDK hands value objects through; compare plain arrays.
+    $plain = json_decode((string) json_encode($sent), true);
+
+    return is_array($plain) ? $plain : [];
+}
+
+/**
  * What pay() sent Mollie to create the payment, with these config keys on
  * top of makeGateway()'s.
  *
@@ -94,19 +130,7 @@ function createdPaymentPayload(
 
     makeGateway($client, $mollie)->pay($order ?? orderAwaitingPayment());
 
-    $sent = [];
-
-    $client->assertSent(function (PendingRequest $request) use (&$sent): bool {
-        $payload = $request->payload()?->all();
-        $sent = is_array($payload) ? $payload : [];
-
-        return true;
-    });
-
-    // The SDK hands value objects through; compare plain arrays.
-    $plain = json_decode((string) json_encode($sent), true);
-
-    return is_array($plain) ? $plain : [];
+    return sentPayload($client, CreatePaymentRequest::class) ?? [];
 }
 
 /**
@@ -187,7 +211,7 @@ function orderPayingWith(
  * @param int $paidHeard
  * @return array{InMemoryOrder, InMemoryPaymentLedger}
  */
-function orderOwingADifference(
+function orderWithABalanceDue(
     MolliePayment $gateway,
     int &$paidHeard = 0
 ): array {

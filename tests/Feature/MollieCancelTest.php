@@ -13,7 +13,6 @@ use Mollie\Api\Exceptions\ServiceUnavailableException;
 use Mollie\Api\Fake\MockMollieClient;
 use Mollie\Api\Fake\MockResponse;
 use Mollie\Api\Fake\SequenceMockResponse;
-use Mollie\Api\Http\PendingRequest;
 use Mollie\Api\Http\Requests\CancelPaymentRequest;
 use Mollie\Api\Http\Requests\CreatePaymentLinkRequest;
 use Mollie\Api\Http\Requests\CreatePaymentRequest;
@@ -49,26 +48,7 @@ function cancelablePaymentBody(string $id): array
  */
 function sentLinkUpdate(MockMollieClient $client): ?array
 {
-    $sent = null;
-
-    try {
-        $client->assertSent(function (PendingRequest $request) use (
-            &$sent
-        ): bool {
-            if (!$request->getRequest() instanceof UpdatePaymentLinkRequest) {
-                return false;
-            }
-
-            $payload = $request->payload()?->all();
-            $sent = json_decode((string) json_encode($payload), true);
-
-            return true;
-        });
-    } catch (\PHPUnit\Framework\AssertionFailedError) {
-        return null;
-    }
-
-    return is_array($sent) ? $sent : null;
+    return sentPayload($client, UpdatePaymentLinkRequest::class);
 }
 
 it('cancels a payment Mollie still lets go', function (): void {
@@ -331,7 +311,7 @@ it('cancels the old payment when the order is paid again', function (): void {
 });
 
 it(
-    'archives the first link when a second difference is asked',
+    'archives the first link when a second supplement is asked',
     function (): void {
         $client = new MockMollieClient([
             CreatePaymentLinkRequest::class => new SequenceMockResponse(
@@ -354,7 +334,7 @@ it(
 
         $gateway = makeGateway($client);
         $paidHeard = 0;
-        [$order, $ledger] = orderOwingADifference($gateway, $paidHeard);
+        [$order, $ledger] = orderWithABalanceDue($gateway, $paidHeard);
 
         $ledger->startSupplement($order, $gateway);
         $ledger->startSupplement($order, $gateway);
@@ -389,7 +369,7 @@ it(
 
         $gateway = makeGateway($client);
         $paidHeard = 0;
-        [$order, $ledger] = orderOwingADifference($gateway, $paidHeard);
+        [$order, $ledger] = orderWithABalanceDue($gateway, $paidHeard);
 
         $ledger->startSupplement($order, $gateway);
 

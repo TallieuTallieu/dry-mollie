@@ -267,7 +267,7 @@ class MolliePayment implements
     }
 
     /**
-     * Start a Mollie payment link for a price difference: $cents for the
+     * Start a Mollie payment link for the balance due: $cents for the
      * order, beside its first payment. A link, not a payment: it lives until
      * paid or withdrawn, so the shop can mail it. Always online — a
      * supplement is never cash or the desk's terminal. Answers the link's
@@ -435,12 +435,7 @@ class MolliePayment implements
             return $this->linkReport($mollie, $paymentId);
         }
 
-        $payment = $this->fetchPayment($mollie, $paymentId);
-
-        return $this->reported(
-            $this->paymentReport($payment),
-            $this->mollieStatus($payment)
-        );
+        return $this->reportPayment($this->fetchPayment($mollie, $paymentId));
     }
 
     /**
@@ -459,10 +454,7 @@ class MolliePayment implements
 
         if ($payment->isCancelable !== true) {
             // Paid, ended, or the customer is already paying: as it stands.
-            return $this->reported(
-                $this->paymentReport($payment),
-                $this->mollieStatus($payment)
-            );
+            return $this->reportPayment($payment);
         }
 
         try {
@@ -472,10 +464,7 @@ class MolliePayment implements
             return $this->reportOf($paymentId);
         }
 
-        return $this->reported(
-            $this->paymentReport($canceled),
-            $this->mollieStatus($canceled)
-        );
+        return $this->reportPayment($canceled);
     }
 
     /**
@@ -619,21 +608,25 @@ class MolliePayment implements
     }
 
     /**
-     * A Mollie payment's report: its status, its money, how it was paid.
+     * A Mollie payment's report: its status, its money, how it was paid —
+     * logged as it goes out.
      *
      * @param Payment $payment
      * @return PaymentReport
      *
      * @throws \Tnt\Ecommerce\NotAnAmount If Mollie's amounts are unreadable.
      */
-    private function paymentReport(Payment $payment): PaymentReport
+    private function reportPayment(Payment $payment): PaymentReport
     {
-        return new PaymentReport(
-            $payment->id,
-            $this->statusFor($payment),
-            $this->movementsOf($payment),
-            method: $this->methodOf($payment),
-            cardLabel: $this->cardLabelOf($payment)
+        return $this->reported(
+            new PaymentReport(
+                $payment->id,
+                $this->statusFor($payment),
+                $this->movementsOf($payment),
+                method: $this->methodOf($payment),
+                cardLabel: $this->cardLabelOf($payment)
+            ),
+            $this->mollieStatus($payment)
         );
     }
 
