@@ -21,7 +21,9 @@ it: the entries a shop already has would be orphaned.
 
 ## What the package does
 
-`MolliePayment` implements `PaymentGatewayInterface`.
+`MolliePayment` implements `PaymentGatewayInterface`, and
+`TestModeInterface` so a shop can tell its test orders apart; see
+[Test mode](#test-mode).
 
 - **`pay($order)`** creates the Mollie payment and answers with a
   `PaymentOutcome`. The payment gets the amount from the order's integer
@@ -379,6 +381,12 @@ there too.
   checkout shows a status picker instead of moving money. The full
   webhook flow runs — but only if `webhook_url` is publicly reachable,
   so tunnel your local environment or test webhooks on staging.
+- `MolliePayment` implements dry-ecommerce's optional `TestModeInterface`.
+  `isTestMode()` is true on a `test_...` key and false on a `live_...`
+  key. It reads the configured key and never asks Mollie, so a shop may
+  ask on every placement. Without a key it is false: cash at the desk
+  still settles, and that money is real. What a test order is, is the
+  shop's; see dry-ecommerce `docs/payment.md`, "A gateway in test mode".
 - With dry's debug mode on (`\dry\Debug::enable()`), the gateway logs to
   the app log (`log/app/app.log`), each line prefixed `Mollie:`: the
   payload `pay()` sends — the billing address by its fields only, never

@@ -16,6 +16,7 @@ use Mollie\Api\Types\PaymentQuery;
 use Oak\Contracts\Config\RepositoryInterface;
 use Tnt\Ecommerce\Contracts\OrderInterface;
 use Tnt\Ecommerce\Contracts\PaymentGatewayInterface;
+use Tnt\Ecommerce\Contracts\TestModeInterface;
 use Tnt\Ecommerce\Model\Order;
 use Tnt\Ecommerce\Money;
 use Tnt\Ecommerce\Payment\EntryKind;
@@ -34,9 +35,10 @@ use Tnt\Mollie\Contracts\PaysAtDeskInterface;
  * Mollie payment and says so, reportOf() tells what Mollie knows about it:
  * its status, its money and how it was paid. It reports and the package
  * writes — no `payment_id`, no `payment_status`, no events, no redirect.
+ * isTestMode() says whether it runs on a Mollie test key.
  * See docs/gateway.md.
  */
-class MolliePayment implements PaymentGatewayInterface
+class MolliePayment implements PaymentGatewayInterface, TestModeInterface
 {
     /**
      * The name every ledger entry is filed under. Never change it: the
@@ -105,6 +107,22 @@ class MolliePayment implements PaymentGatewayInterface
     public function provider(): string
     {
         return self::PROVIDER;
+    }
+
+    /**
+     * Whether payments run on Mollie's test environment: the configured key
+     * is a `test_` one. Read from the key, never asked of Mollie — a shop
+     * may ask on every placement. No key is not test mode: cash at the desk
+     * still settles without one, and that money is real.
+     *
+     * @return bool
+     */
+    public function isTestMode(): bool
+    {
+        return str_starts_with(
+            $this->configuredString('mollie.api_key'),
+            'test_'
+        );
     }
 
     /**
